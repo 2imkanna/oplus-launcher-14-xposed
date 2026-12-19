@@ -1,0 +1,251 @@
+package moe.dwcphng.launcherfx;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
+import de.robv.android.xposed.XSharedPreferences;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+/**
+ * Hook vào com.android.launcher (ColorOS 14, v14.1.21) để ép hiệu ứng flagship.
+ * Tên class/method lấy từ việc giải mã APK; hook nào không tìm thấy chỉ ghi log, không làm crash.
+ */
+public class MainHook implements IXposedHookLoadPackage {
+
+    private static final String TAG = "LauncherFX";
+
+    private static final String C_APP_FEATURE = "com.android.common.util.AppFeatureUtils";
+    private static final String C_PLATFORM = "com.android.common.util.PlatformLevelUtils";
+    private static final String C_PRESSURE = "com.android.common.util.LauncherAnimationLevelUtils";
+    private static final String C_ANIM_HELPER = "com.oplus.quickstep.utils.AnimationFeatureHelper";
+    private static final String C_FEATURE_PROVIDER = "com.oplus.coreapp.appfeature.AppFeatureProviderUtils";
+    private static final String C_FEATURE_MGR = "com.oplus.content.OplusFeatureConfigManager";
+
+    private static void log(String s) {
+        XposedBridge.log("[" + TAG + "] " + s);
+    }
+
+    @Override
+    public void handleLoadPackage(LoadPackageParam lp) {
+        if (!Prefs.LAUNCHER_PKG.equals(lp.packageName)) return;
+
+        final XSharedPreferences p = new XSharedPreferences(Prefs.MODULE_PKG, Prefs.FILE);
+        p.makeWorldReadable();
+        p.reload();
+
+        if (!p.getBoolean(Prefs.K_ENABLED, true)) {
+            log("tắt từ công tắc tổng, bỏ qua");
+            return;
+        }
+
+        final int level = p.getInt(Prefs.K_LEVEL, 2);
+        final boolean aAsAPlus = p.getBoolean(Prefs.K_A_AS_A_PLUS, true);
+        final boolean noLight = p.getBoolean(Prefs.K_NO_LIGHT, true);
+        final boolean blur = p.getBoolean(Prefs.K_BLUR, true);
+        final boolean unlock = p.getBoolean(Prefs.K_UNLOCK, true);
+        final boolean rus = p.getBoolean(Prefs.K_RUS, true);
+        final boolean noPressure = p.getBoolean(Prefs.K_NO_PRESSURE, true);
+        final boolean experimental = p.getBoolean(Prefs.K_EXPERIMENTAL, false);
+        log("cấu hình: level=" + level + " aAsAPlus=" + aAsAPlus + " noLight=" + noLight
+                + " blur=" + blur + " unlock=" + unlock + " rus=" + rus
+                + " noPressure=" + noPressure + " experimental=" + experimental);
+
+        final ClassLoader cl = lp.classLoader;
+
+        // ---------- 1) Cấp độ animation ----------
+        if (level >= 1 && level <= 4) {
+            hookAnimLevel(cl, level, aAsAPlus);
+        }
+
+        // ---------- 2) Tên feature (OplusFeatureConfigManager + AppFeatureProviderUtils) ----------
+        final Map<String, Boolean> feat = new HashMap<>();
+        if (level >= 1 && level <= 4) {
+            feat.put("com.android.launcher.animation_level_disable", false);
+            feat.put("com.android.launcher.animation_level_a_as_a_plus", aAsAPlus);
+        }
+        if (noLight) {
+            for (String f : new String[]{
+                    "com.android.launcher.light_animator",
+                    "com.android.launcher.light_weight_os",
+                    "com.android.launcher.light_launch_app_animation",
+                    "com.android.launcher.light_folder_animation",
+                    "com.android.launcher.light_enter_recents_animation",
+                    "com.android.launcher.home_gesture_light_animation",
+                    "com.android.launcher.overlay_disable_scale_animation",
+                    "oplus.software.windowanimaiton.light",
+                    "oplus.software.windowanimaiton.low.end.config"}) {
+                feat.put(f, false);
+            }
+        }
+        if (blur) {
+            for (String f : new String[]{
+                    "com.android.launcher.recent_disable_blur",
+                    "com.android.launcher.start_app_disable_blur",
+                    "com.android.launcher.all_apps_disable_blur",
+                    "com.android.launcher.spring_loaded_disable_blur",
+                    "com.android.launcher.toggle_bar_disable_blur",
+                    "com.android.launcher.page_preview_disable_blur",
+                    "com.android.launcher.LOW_GAUSSIAN_BLUR",
+                    "com.android.launcher.ICON_BLUR_DISABLED"}) {
+                feat.put(f, false);
+            }
+            feat.put("com.android.launcher.is_support_icon_blur", true);
+            feat.put("com.android.launcher.DEVICE_LEVEL_HIGH", true);
+        }
+        if (unlock) {
+            feat.put("com.android.launcher.disable_unlock_anim", false);
+        }
+        if (experimental) {
+            feat.put("com.android.launcher.support_spring_animation_app_start", true);
+            feat.put("com.android.launcher.APP_LAUNCH_S_ANIMATION", true);
+        }
+        if (!feat.isEmpty()) {
+            hookFeatureNames(cl, feat);
+        }
+
+        // ---------- 3) Getter của AppFeatureUtils (chắc ăn, phòng khi giá trị đã được cache) ----------
+        final Class<?> afu = XposedHelpers.findClassIfExists(C_APP_FEATURE, cl);
+        if (afu == null) {
+            log("KHÔNG thấy " + C_APP_FEATURE);
+        } else {
+            if (level >= 1 && level <= 4) {
+                constant(afu, "isAnimationLevelDisable", false);
+                constant(afu, "isAnimationLevelAAsAPlus", aAsAPlus);
+            }
+            if (noLight) {
+                for (String m : new String[]{
+                        "isLightWeightOS", "isLightOSAnimation", "isNotHighOSAnimation",
+                        "isDisableWallPaperZoomOut", "isLightFolderAnimation",
+                        "isLightEnterRecentsAnimation", "isFeatureAppTransitionByLight",
+                        "isHomeGestureLightAnimation", "isOverlayDisableScaleAnimation",
+                        "isDisableNewWallpaperAnimation", "isDisableIconHoverAnim"}) {
+                    constant(afu, m, false);
+                }
+            }
+            if (blur) {
+                for (String m : new String[]{
+                        "isAllAppsDisableBlur", "isRecentsDisableBlur", "isStartAppDisableBlur",
+                        "isSpringLoadedDisableBlur", "isToggleBarDisableBlur",
+                        "isPagePreviewDisableBlur", "isLowGaussianBlur", "isIconBlurDisabled"}) {
+                    constant(afu, m, false);
+                }
+                constant(afu, "getAllowLauncherBlur", true);
+            }
+            if (unlock) {
+                constant(afu, "isDisableUnlockAnim", false);
+            }
+            if (experimental) {
+                constant(afu, "isSupportSpringAnimationAppStart", true);
+                constant(afu, "isAppLaunchSAnimation", true);
+            }
+        }
+
+        // ---------- 4) Cờ RUS (cấu hình đẩy từ xa của OPPO) ----------
+        if (rus) {
+            final Class<?> afh = XposedHelpers.findClassIfExists(C_ANIM_HELPER, cl);
+            if (afh == null) {
+                log("KHÔNG thấy " + C_ANIM_HELPER);
+            } else {
+                constant(afh, "getRTUnlockEnable", 1);
+                constant(afh, "getAsyncEnable", 1);
+                constant(afh, "getIconBlurEnable", 1);
+            }
+        }
+
+        // ---------- 5) Không hạ hiệu ứng khi nóng / CPU cao ----------
+        if (noPressure) {
+            final Class<?> pr = XposedHelpers.findClassIfExists(C_PRESSURE, cl);
+            if (pr == null) {
+                log("KHÔNG thấy " + C_PRESSURE);
+            } else {
+                constant(pr, "isPressure", false);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+
+    private void hookAnimLevel(ClassLoader cl, final int level, final boolean aAsAPlus) {
+        // Prop mà PlatformLevelUtils đọc (cache 1 lần khi khởi động process).
+        try {
+            XposedHelpers.findAndHookMethod("android.os.SystemProperties", cl, "getInt",
+                    String.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if ("persist.sys.oplus.anim_level".equals(param.args[0])) {
+                                param.setResult(level);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            log("hook SystemProperties.getInt lỗi: " + t);
+        }
+
+        final Class<?> plu = XposedHelpers.findClassIfExists(C_PLATFORM, cl);
+        if (plu == null) {
+            log("KHÔNG thấy " + C_PLATFORM);
+            return;
+        }
+        // Thang cũ (Low=1, Middle=2, High=3) suy ra từ thang mới (1=A+ ... 4=B)
+        final int legacy;
+        switch (level) {
+            case 1: legacy = 3; break;
+            case 2: legacy = aAsAPlus ? 3 : 2; break;
+            case 3: legacy = 2; break;
+            default: legacy = 1; break;
+        }
+        constant(plu, "isAnimationLevelValid", true);
+        XposedBridge.hookAllMethods(plu, "isAnimationLevel", new XC_MethodReplacement() {
+            @Override
+            protected Object replaceHookedMethod(MethodHookParam param) {
+                int i = (Integer) param.args[0];
+                return (aAsAPlus && level == 2) ? (i == 1) : (i == level);
+            }
+        });
+        constant(plu, "getAnimationLevel", legacy);
+        constant(plu, "getGaussianLevel", legacy);
+        log("PlatformLevelUtils: level=" + level + " legacy=" + legacy);
+    }
+
+    private void hookFeatureNames(ClassLoader cl, final Map<String, Boolean> map) {
+        final XC_MethodHook h = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null) return;
+                for (Object a : param.args) {
+                    if (a instanceof String) {
+                        Boolean v = map.get(a);
+                        if (v != null) param.setResult(v);
+                        return;
+                    }
+                }
+            }
+        };
+        Class<?> mgr = XposedHelpers.findClassIfExists(C_FEATURE_MGR, cl);
+        if (mgr != null) {
+            log("hook " + C_FEATURE_MGR + ".hasFeature x" + XposedBridge.hookAllMethods(mgr, "hasFeature", h).size());
+        } else {
+            log("KHÔNG thấy " + C_FEATURE_MGR);
+        }
+        Class<?> prov = XposedHelpers.findClassIfExists(C_FEATURE_PROVIDER, cl);
+        if (prov != null) {
+            log("hook " + C_FEATURE_PROVIDER + ".isFeatureSupport x" + XposedBridge.hookAllMethods(prov, "isFeatureSupport", h).size());
+        } else {
+            log("KHÔNG thấy " + C_FEATURE_PROVIDER);
+        }
+    }
+
+    private void constant(Class<?> c, String method, Object value) {
+        try {
+            int n = XposedBridge.hookAllMethods(c, method, XC_MethodReplacement.returnConstant(value)).size();
+            if (n == 0) log("không có method " + c.getSimpleName() + "." + method);
+        } catch (Throwable t) {
+            log("hook " + c.getSimpleName() + "." + method + " lỗi: " + t);
+        }
+    }
+}
