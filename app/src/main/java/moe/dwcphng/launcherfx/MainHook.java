@@ -28,6 +28,17 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String C_BTV = "com.android.launcher3.BubbleTextView";
     private static final String C_KG_UTILS = "com.android.keyguardservice.KeyGuardDismissedUtils";
     private static final String C_SUPER_TEXT = "android.widget.OplusSuperTextHelper";
+    private static final String C_SPEED_HANDLER = "com.android.launcher3.anim.AppLaunchAnimSpeedHandler";
+    private static final String C_VALUE_ANIM = "com.android.launcher3.OplusLauncherAppTransitionValueAnimator";
+    private static final String C_APP_ANIMATOR_COMPANION = "com.android.launcher3.anim.AppTransitionAnimator$Companion";
+
+    /** Độ sâu lồng nhau của các hàm tính thời lượng, để chỉ nhân tốc độ 1 lần ở lớp ngoài cùng. */
+    private static final ThreadLocal<int[]> DUR_DEPTH = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
 
     private static void log(String s) {
         XposedBridge.log("[" + TAG + "] " + s);
@@ -54,9 +65,11 @@ public class MainHook implements IXposedHookLoadPackage {
         final boolean rus = p.getBoolean(Prefs.K_RUS, true);
         final boolean noPressure = p.getBoolean(Prefs.K_NO_PRESSURE, true);
         final boolean experimental = p.getBoolean(Prefs.K_EXPERIMENTAL, false);
+        final int speedPct = Math.max(100, Math.min(200, p.getInt(Prefs.K_APP_SPEED, 100)));
         log("cấu hình: level=" + level + " aAsAPlus=" + aAsAPlus + " noLight=" + noLight
                 + " blur=" + blur + " unlock=" + unlock + " rus=" + rus
-                + " noPressure=" + noPressure + " experimental=" + experimental);
+                + " noPressure=" + noPressure + " experimental=" + experimental
+                + " appSpeed=" + speedPct + "%");
 
         final ClassLoader cl = lp.classLoader;
 
@@ -170,6 +183,11 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
+        // ---------- 5b) Tốc độ animation mở/đóng app (1x..2x) ----------
+        if (speedPct > 100) {
+            hookAppSpeed(cl, speedPct / 100f);
+        }
+
         // ---------- 6) Tương thích framework thiếu API multi-node (chống crash lúc mở khóa) ----------
         hookMultiNodeCompat(cl);
     }
@@ -222,6 +240,83 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
         }
+    }
+
+    /**
+     * Tăng tốc animation mở/đóng app, chỉ đụng các đường mở/đóng app:
+     *  - Đường spring (AppTransitionSpringAnim, SwipeUpSpringAnim, RectFSpringAnim, vuốt về nhà):
+     *    launcher chia stiffness cho sDurationScale^2, nên đặt sDurationScale = gốc / speed
+     *    => stiffness nhân speed^2 => chu kỳ spring giảm speed lần.
+     *  - Đường theo thời lượng (ObjectAnimator + OSpringInterpolator, content/depth/blur):
+     *    chia thời lượng cho speed.
+     */
+    private void hookAppSpeed(ClassLoader cl, final float speed) {
+        // 1) Hệ số thời lượng dùng cho các spring
+        final Class<?> h = XposedHelpers.findClassIfExists(C_SPEED_HANDLER, cl);
+        if (h == null) {
+            log("KHÔNG thấy " + C_SPEED_HANDLER);
+        } else {
+            final XC_MethodHook apply = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        float cur = XposedHelpers.getStaticFloatField(h, "sDurationScale");
+                        if (cur != 0f) { // 0 = người dùng đã tắt animation hệ thống, giữ nguyên
+                            XposedHelpers.setStaticFloatField(h, "sDurationScale", cur / speed);
+                        }
+                    } catch (Throwable t) {
+                        log("đặt sDurationScale lỗi: " + t);
+                    }
+                }
+            };
+            log("hook " + C_SPEED_HANDLER + " <init> x" + XposedBridge.hookAllConstructors(h, apply).size());
+            Class<?> obs = XposedHelpers.findClassIfExists(C_SPEED_HANDLER + "$SystemAnimDurationObserver", cl);
+            if (obs != null) {
+                XposedBridge.hookAllMethods(obs, "onChange", apply);
+            } else {
+                log("KHÔNG thấy SystemAnimDurationObserver");
+            }
+        }
+
+        // 2) Thời lượng: chỉ nhân ở lớp gọi ngoài cùng (tránh nhân đôi vì các hàm gọi lẫn nhau)
+        final XC_MethodHook dur = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                DUR_DEPTH.get()[0]++;
+            }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                int[] d = DUR_DEPTH.get();
+                d[0]--;
+                if (d[0] > 0) return;
+                d[0] = 0;
+                if (param.hasThrowable()) return;
+                Object r = param.getResult();
+                if (r instanceof Long) {
+                    long v = (Long) r;
+                    if (v > 0) param.setResult(Math.max(1L, Math.round(v / speed)));
+                }
+            }
+        };
+        Class<?> va = XposedHelpers.findClassIfExists(C_VALUE_ANIM, cl);
+        if (va == null) {
+            log("KHÔNG thấy " + C_VALUE_ANIM);
+        } else {
+            for (String m : new String[]{"getAppLaunchAnimDuration",
+                    "getAppLaunchContentAnimDuration", "getAppLaunchDepthAnimDuration"}) {
+                log("hook duration " + m + " x" + XposedBridge.hookAllMethods(va, m, dur).size());
+            }
+        }
+        Class<?> comp = XposedHelpers.findClassIfExists(C_APP_ANIMATOR_COMPANION, cl);
+        if (comp == null) {
+            log("KHÔNG thấy " + C_APP_ANIMATOR_COMPANION);
+        } else {
+            for (String m : new String[]{"getAnimDuration", "getRlmOpenAnimDuration"}) {
+                log("hook duration Companion." + m + " x" + XposedBridge.hookAllMethods(comp, m, dur).size());
+            }
+        }
+        log("tốc độ mở/đóng app = " + speed + "x");
     }
 
     private void hookAnimLevel(ClassLoader cl, final int level, final boolean aAsAPlus) {

@@ -16,6 +16,7 @@ import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -104,6 +105,36 @@ public class MainActivity extends Activity {
         addSwitch(root, Prefs.K_NO_PRESSURE, "Không giảm hiệu ứng khi nóng/tải cao",
                 "Launcher gốc hạ hiệu ứng khi CPU ≥ 95% hoặc nhiệt độ ≥ 45°C. Tắt cơ chế này; máy có thể nóng hơn.", true);
 
+        section(root, "Tốc độ mở/đóng app");
+        final TextView speedLabel = new TextView(this);
+        speedLabel.setTextSize(15);
+        speedLabel.setPadding(0, 0, 0, dp(2));
+        root.addView(speedLabel);
+        final SeekBar speedBar = new SeekBar(this);
+        speedBar.setMax(20); // 0..20 => 1.00x..2.00x, mỗi nấc 0.05x
+        int pct = Math.max(100, Math.min(200, sp.getInt(Prefs.K_APP_SPEED, 100)));
+        speedBar.setProgress((pct - 100) / 5);
+        speedLabel.setText(speedText(speedBar.getProgress()));
+        speedBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                speedLabel.setText(speedText(progress));
+                if (fromUser) {
+                    sp.edit().putInt(Prefs.K_APP_SPEED, 100 + progress * 5).apply();
+                    changed();
+                }
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        root.addView(speedBar);
+        TextView speedDesc = new TextView(this);
+        speedDesc.setText("Chỉ ảnh hưởng animation mở và đóng app (gồm vuốt về nhà). 1.00x là mặc định, không can thiệp.");
+        speedDesc.setTextSize(12);
+        speedDesc.setAlpha(0.7f);
+        root.addView(speedDesc);
+
         section(root, "Thử nghiệm");
         addSwitch(root, Prefs.K_EXPERIMENTAL, "Spring + S-animation khi mở app",
                 "Ép support_spring_animation_app_start và APP_LAUNCH_S_ANIMATION. Chưa kiểm chứng, nếu lỗi thì tắt.", false);
@@ -128,6 +159,10 @@ public class MainActivity extends Activity {
         root.addView(info);
 
         setContentView(sv);
+    }
+
+    private static String speedText(int progress) {
+        return String.format(java.util.Locale.US, "Tốc độ: %.2fx", 1.0 + progress * 0.05);
     }
 
     private void section(LinearLayout root, String t) {
