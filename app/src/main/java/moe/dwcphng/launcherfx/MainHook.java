@@ -25,6 +25,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String C_ANIM_HELPER = "com.oplus.quickstep.utils.AnimationFeatureHelper";
     private static final String C_FEATURE_PROVIDER = "com.oplus.coreapp.appfeature.AppFeatureProviderUtils";
     private static final String C_FEATURE_MGR = "com.oplus.content.OplusFeatureConfigManager";
+    private static final String C_BTV = "com.android.launcher3.BubbleTextView";
+    private static final String C_KG_UTILS = "com.android.keyguardservice.KeyGuardDismissedUtils";
+    private static final String C_SUPER_TEXT = "android.widget.OplusSuperTextHelper";
 
     private static void log(String s) {
         XposedBridge.log("[" + TAG + "] " + s);
@@ -166,9 +169,60 @@ public class MainHook implements IXposedHookLoadPackage {
                 constant(pr, "isPressure", false);
             }
         }
+
+        // ---------- 6) Tương thích framework thiếu API multi-node (chống crash lúc mở khóa) ----------
+        hookMultiNodeCompat(cl);
     }
 
     // ------------------------------------------------------------------
+
+    /**
+     * Animation mở khóa gọi BubbleTextView.setMultiNodeEnable -> OplusSuperTextHelper.setMultiNodeText/Icon.
+     * Framework của một số máy (vd. A3x) không có các hàm này => NoSuchMethodError làm launcher crash.
+     */
+    private void hookMultiNodeCompat(ClassLoader cl) {
+        boolean supported = false;
+        try {
+            Class<?> h = XposedHelpers.findClassIfExists(C_SUPER_TEXT, cl);
+            Class<?> tv = android.widget.TextView.class;
+            supported = h != null
+                    && XposedHelpers.findMethodExactIfExists(h, "setMultiNodeText", tv, boolean.class) != null
+                    && XposedHelpers.findMethodExactIfExists(h, "setMultiNodeIcon", tv, boolean.class) != null;
+        } catch (Throwable t) {
+            log("kiểm tra OplusSuperTextHelper lỗi: " + t);
+        }
+        log("OplusSuperTextHelper multi-node được hỗ trợ: " + supported);
+
+        if (!supported) {
+            // Bỏ hẳn bước bật/tắt multi-node trong luồng mở khóa (không đụng alpha chữ nên nhãn app vẫn hiện).
+            Class<?> kg = XposedHelpers.findClassIfExists(C_KG_UTILS, cl);
+            if (kg != null) {
+                constant(kg, "setMultiNodeEnable", null);
+            } else {
+                log("KHÔNG thấy " + C_KG_UTILS);
+            }
+            Class<?> btv = XposedHelpers.findClassIfExists(C_BTV, cl);
+            if (btv != null) {
+                constant(btv, "setMultiNodeEnable", null);
+            } else {
+                log("KHÔNG thấy " + C_BTV);
+            }
+        }
+
+        // Lưới an toàn: nếu vẫn dính NoSuchMethodError thì nuốt lỗi thay vì crash.
+        Class<?> btv2 = XposedHelpers.findClassIfExists(C_BTV, cl);
+        if (btv2 != null) {
+            XposedBridge.hookAllMethods(btv2, "setMultiNodeEnable", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.getThrowable() instanceof NoSuchMethodError) {
+                        log("nuốt NoSuchMethodError ở setMultiNodeEnable");
+                        param.setThrowable(null);
+                    }
+                }
+            });
+        }
+    }
 
     private void hookAnimLevel(ClassLoader cl, final int level, final boolean aAsAPlus) {
         // Prop mà PlatformLevelUtils đọc (cache 1 lần khi khởi động process).
